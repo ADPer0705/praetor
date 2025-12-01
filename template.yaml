@@ -1,0 +1,545 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: "Praetor: Serverless Cloud Security Auditor (Free Tier)"
+
+Parameters:
+  SlackWebhookUrl:
+    Type: String
+    Description: "Slack Incoming Webhook URL (Optional)"
+    Default: ""
+  IamMaxAccessKeyAgeDays:
+    Type: String
+    Description: "Maximum allowed age (days) for active IAM access keys"
+    Default: "90"
+
+Globals:
+  Function:
+    Timeout: 60
+    MemorySize: 128
+    Runtime: python3.12
+    Architectures:
+      - x86_64
+
+Resources:
+  # 1. The Auditor Function
+  PraetorAuditorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: auditor.lambda_handler
+      Runtime: python3.12
+      Environment:
+        Variables:
+          SLACK_WEBHOOK_URL: !Ref SlackWebhookUrl
+          IAM_MAX_ACCESS_KEY_AGE_DAYS: !Ref IamMaxAccessKeyAgeDays
+      
+      # The "Function URL" gives us the public HTTP endpoint to download the report
+      FunctionUrlConfig:
+        AuthType: NONE
+      
+      # Permissions (The "Role")
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                # S3 Auditing
+                - s3:ListAllMyBuckets
+                - s3:GetBucketEncryption
+                - s3:GetBucketLocation
+                - s3:GetBucketLogging
+                - s3:GetBucketVersioning
+                - s3:GetPublicAccessBlock
+                - s3:GetBucketPolicy
+                - s3:GetBucketAcl
+                - s3:GetLifecycleConfiguration
+                - s3:GetReplicationConfiguration
+                - s3:GetBucketCORS
+                # EC2 Auditing
+                - ec2:DescribeInstances
+                - ec2:DescribeSecurityGroups
+                - ec2:DescribeVpcs
+                - ec2:DescribeNetworkAcls
+                - ec2:DescribeFlowLogs
+                - ec2:DescribeRegions
+                - ec2:DescribeVolumes
+                - ec2:DescribeSnapshots
+                - ec2:DescribeImages
+                - ec2:DescribeAddresses
+                - ec2:DescribeLaunchTemplates
+                # IAM Auditing
+                - iam:ListUsers
+                - iam:ListMFADevices
+                - iam:ListAccessKeys
+                - iam:GetAccountPasswordPolicy
+                - iam:GetAccountSummary
+                - iam:ListRoles
+                - iam:ListRolePolicies
+                - iam:ListAttachedRolePolicies
+                - iam:ListUserPolicies
+                - iam:ListAttachedUserPolicies
+                - iam:ListGroupsForUser
+                - iam:GenerateCredentialReport
+                - iam:GetCredentialReport
+                - iam:ListPolicies
+                - iam:GetPolicyVersion
+                - iam:ListAccountAliases
+                # CloudTrail & Logging Auditing
+                - cloudtrail:DescribeTrails
+                - cloudtrail:GetTrailStatus
+                - cloudtrail:GetEventSelectors
+                - logs:DescribeLogGroups
+                # Config Status Check
+                - config:DescribeConfigurationRecorders
+                - config:DescribeConfigurationRecorderStatus
+                # RDS Auditing
+                - rds:DescribeDBInstances
+                - rds:DescribeDBClusters
+                - rds:DescribeDBSnapshots
+                - rds:DescribeDBSecurityGroups
+                - rds:DescribeDBSubnetGroups
+                # KMS Auditing
+                - kms:ListKeys
+                - kms:ListAliases
+                - kms:DescribeKey
+                - kms:GetKeyRotationStatus
+                - kms:GetKeyPolicy
+                # Secrets Manager Auditing
+                - secretsmanager:ListSecrets
+                - secretsmanager:DescribeSecret
+                # SSM Parameter Store Auditing
+                - ssm:DescribeParameters
+                # Lambda Auditing
+                - lambda:ListFunctions
+                - lambda:GetPolicy
+                - lambda:GetFunctionUrlConfig
+                # Load Balancer Auditing
+                - elasticloadbalancing:DescribeLoadBalancers
+                - elasticloadbalancing:DescribeListeners
+                - elasticloadbalancing:DescribeLoadBalancerAttributes
+                # SNS/SQS Auditing
+                - sns:ListTopics
+                - sns:GetTopicAttributes
+                - sqs:ListQueues
+                - sqs:GetQueueAttributes
+                # ECS/ECR Auditing
+                - ecs:ListClusters
+                - ecr:DescribeRepositories
+                - ecr:DescribeImageScanFindings
+                # STS for account info
+                - sts:GetCallerIdentity
+              Resource: "*"
+      
+      # The Schedule (Daily at 8 AM UTC)
+      Events:
+        DailyScan:
+          Type: Schedule
+          Properties:
+            Schedule: cron(0 8 * * ? *)
+            Description: "Runs the security audit every morning"
+
+  # 2. CloudTrail S3 Bucket for logs
+  # Note: S3 access logging disabled (would require second bucket, adds complexity)
+  # Note: Using S3-managed encryption (AES256) instead of KMS (Free Tier)
+  PraetorCloudTrailBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'praetor-cloudtrail-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldLogs
+            Status: Enabled
+            ExpirationInDays: 90
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # 3. CloudTrail Bucket Policy
+  PraetorCloudTrailBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref PraetorCloudTrailBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt PraetorCloudTrailBucket.Arn
+              - !Sub '${PraetorCloudTrailBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+          - Sid: AWSCloudTrailAclCheck
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt PraetorCloudTrailBucket.Arn
+          - Sid: AWSCloudTrailWrite
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub '${PraetorCloudTrailBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                s3:x-amz-acl: bucket-owner-full-control
+
+  # 4. CloudTrail
+  # Note: CloudWatch Logs integration disabled (costs money for log ingestion)
+  # Note: KMS encryption disabled (KMS key costs $1/month)
+  # Note: S3 Data Events disabled (not needed for management events only)
+  PraetorCloudTrail:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: PraetorCloudTrailBucketPolicy
+    Properties:
+      TrailName: praetor-security-trail
+      S3BucketName: !Ref PraetorCloudTrailBucket
+      IsLogging: true
+      IsMultiRegionTrail: true
+      IncludeGlobalServiceEvents: true
+      EnableLogFileValidation: true
+      EventSelectors:
+        - ReadWriteType: All
+          IncludeManagementEvents: true
+
+  # 5. The Guardian Function
+  PraetorGuardianFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: guardian.lambda_handler
+      Runtime: python3.12
+      Environment:
+        Variables:
+          SLACK_WEBHOOK_URL: !Ref SlackWebhookUrl
+      
+      # Permissions for Guardian to remediate threats
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                # EC2 Network Security
+                - ec2:RevokeSecurityGroupIngress
+                - ec2:DescribeSecurityGroups
+                # EC2 Compute Security
+                - ec2:TerminateInstances
+                - ec2:ModifyInstanceMetadataOptions
+                - ec2:DescribeInstances
+                # IAM Security
+                - iam:DetachUserPolicy
+                - iam:DeleteUserPolicy
+                - iam:PutUserPolicy
+                - iam:DeleteAccessKey
+                - iam:UpdateAccountPasswordPolicy
+                - iam:DetachRolePolicy
+                - iam:DeleteRolePolicy
+                - iam:GetUser
+                - iam:ListAttachedUserPolicies
+                - iam:ListUserPolicies
+                # S3 Security
+                - s3:DeleteBucketPolicy
+                - s3:PutPublicAccessBlock
+                - s3:PutBucketEncryption
+                - s3:PutBucketVersioning
+                - s3:GetBucketPolicy
+                - s3:GetPublicAccessBlock
+                - s3:GetBucketEncryption
+                - s3:GetBucketVersioning
+              Resource: "*"
+      
+      # EventBridge Rules for all attack vectors
+      Events:
+        # Network Security Events
+        SecurityGroupChange:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.ec2
+              detail-type:
+                - AWS API Call via CloudTrail
+              detail:
+                eventName:
+                  - AuthorizeSecurityGroupIngress
+        
+        SecurityGroupRuleRemoval:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.ec2
+              detail-type:
+                - AWS API Call via CloudTrail
+              detail:
+                eventName:
+                  - RevokeSecurityGroupIngress
+        
+        # IAM Attack Vectors
+        PolicyAttachment:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.iam
+              detail-type:
+                - AWS API Call via CloudTrail
+              detail:
+                eventName:
+                  - AttachUserPolicy
+                  - PutUserPolicy
+                  - AttachRolePolicy
+                  - PutRolePolicy
+        
+        PolicyDetachment:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.iam
+              detail-type:
+                - AWS API Call via CloudTrail
+              detail:
+                eventName:
+                  - DetachUserPolicy
+                  - DeleteUserPolicy
+        
+        AccessKeyCreation:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.iam
+              detail-type:
+                - AWS API Call via CloudTrail
+              detail:
+                eventName:
+                  - CreateAccessKey
+        
+        AccessKeyDeletion:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.iam
+              detail-type:
+                - AWS API Call via CloudTrail
+              detail:
+                eventName:
+                  - DeleteAccessKey
+        
+        MFARemoval:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.iam
+              detail-type:
+                - AWS API Call via CloudTrail
+              detail:
+                eventName:
+                  - DeactivateMFADevice
+                  - DeleteVirtualMFADevice
+        
+        PasswordPolicyChange:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.iam
+              detail-type:
+                - AWS API Call via CloudTrail
+              detail:
+                eventName:
+                  - UpdateAccountPasswordPolicy
+        
+        ConsoleLoginEvent:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.signin
+              detail-type:
+                - AWS Console Sign In via CloudTrail
+        
+        # STS Events for brute force detection
+        AssumeRoleEvent:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.sts
+              detail-type:
+                - AWS API Call via CloudTrail
+              detail:
+                eventName:
+                  - AssumeRole
+                  - AssumeRoleWithSAML
+                  - AssumeRoleWithWebIdentity
+        
+        # Compute Attack Vectors
+        InstanceLaunch:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.ec2
+              detail-type:
+                - AWS API Call via CloudTrail
+              detail:
+                eventName:
+                  - RunInstances
+        
+        IMDSModification:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.ec2
+              detail-type:
+                - AWS API Call via CloudTrail
+              detail:
+                eventName:
+                  - ModifyInstanceMetadataOptions
+        
+        MassInstanceStop:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.ec2
+              detail-type:
+                - AWS API Call via CloudTrail
+              detail:
+                eventName:
+                  - StopInstances
+        
+        MassInstanceTermination:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.ec2
+              detail-type:
+                - AWS API Call via CloudTrail
+              detail:
+                eventName:
+                  - TerminateInstances
+        
+        # Storage Attack Vectors
+        BucketPolicyChange:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.s3
+              detail-type:
+                - AWS API Call via CloudTrail
+              detail:
+                eventName:
+                  - PutBucketPolicy
+                  - DeleteBucketPolicy
+        
+        PublicAccessBlockChange:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.s3
+              detail-type:
+                - AWS API Call via CloudTrail
+              detail:
+                eventName:
+                  - PutPublicAccessBlock
+                  - DeletePublicAccessBlock
+        
+        EncryptionChange:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.s3
+              detail-type:
+                - AWS API Call via CloudTrail
+              detail:
+                eventName:
+                  - DeleteBucketEncryption
+                  - PutBucketEncryption
+        
+        LoggingChange:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.s3
+              detail-type:
+                - AWS API Call via CloudTrail
+              detail:
+                eventName:
+                  - PutBucketLogging
+        
+        BucketDeletion:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.s3
+              detail-type:
+                - AWS API Call via CloudTrail
+              detail:
+                eventName:
+                  - DeleteBucket
+        
+        VersioningChange:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.s3
+              detail-type:
+                - AWS API Call via CloudTrail
+              detail:
+                eventName:
+                  - PutBucketVersioning
+        
+        LifecycleChange:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.s3
+              detail-type:
+                - AWS API Call via CloudTrail
+              detail:
+                eventName:
+                  - PutBucketLifecycleConfiguration
+
+Outputs:
+  DownloadReportUrl:
+    Description: "Click this link to download your HTML Security Report"
+    Value:
+      Fn::GetAtt:
+        - PraetorAuditorFunctionUrl
+        - FunctionUrl
+  
+  CloudTrailName:
+    Description: "CloudTrail trail name for Guardian event detection"
+    Value: !Ref PraetorCloudTrail
+  
+  CloudTrailBucket:
+    Description: "S3 bucket storing CloudTrail logs"
+    Value: !Ref PraetorCloudTrailBucket
+  
+  GuardianFunctionArn:
+    Description: "Guardian Lambda function ARN"
+    Value: !GetAtt PraetorGuardianFunction.Arn

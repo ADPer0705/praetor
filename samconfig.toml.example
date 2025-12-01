@@ -1,0 +1,41 @@
+# SAM Configuration File
+# This file stores deployment parameters
+# DO NOT commit with real webhook URLs!
+
+version = 0.1
+
+[default]
+[default.deploy]
+[default.deploy.parameters]
+stack_name = "praetor"
+s3_bucket = ""
+s3_prefix = "praetor"
+region = "us-east-1"
+confirm_changeset = true
+capabilities = "CAPABILITY_IAM"
+parameter_overrides = "SlackWebhookUrl=\"\" IamMaxAccessKeyAgeDays=\"90\""
+image_repositories = []
+
+[default.build.parameters]
+cached = true
+parallel = true
+
+[default.validate.parameters]
+lint = true
+
+[default.sync.parameters]
+watch = true
+
+[dev]
+[dev.deploy.parameters]
+stack_name = "praetor-dev"
+region = "us-east-1"
+capabilities = "CAPABILITY_IAM"
+parameter_overrides = "SlackWebhookUrl=\"\" IamMaxAccessKeyAgeDays=\"90\""
+
+[prod]
+[prod.deploy.parameters]
+stack_name = "praetor-prod"
+region = "us-east-1"
+capabilities = "CAPABILITY_IAM"
+parameter_overrides = "SlackWebhookUrl=\"\" IamMaxAccessKeyAgeDays=\"90\""

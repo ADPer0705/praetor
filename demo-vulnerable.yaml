@@ -1,0 +1,317 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: |
+  Praetor Demo: Intentionally Vulnerable Resources (Free Tier Only)
+  ================================================================
+  WARNING: This template deploys INSECURE resources for demonstration purposes.
+  Deploy ONLY in isolated test accounts. Delete after testing.
+  
+  Resources created:
+  - S3 bucket (no encryption, no versioning, no public access block)
+  - Security group (SSH/RDP/MySQL exposed to 0.0.0.0/0)
+  - IAM user with inline policy (no MFA)
+  - IAM role with overly permissive trust policy
+  - Lambda with deprecated runtime and secrets in env vars
+  - Weak account password policy
+
+Parameters:
+  Environment:
+    Type: String
+    Default: "vulnerable-demo"
+    Description: "Environment tag for all resources"
+    AllowedValues:
+      - "vulnerable-demo"
+
+Resources:
+  # ==========================================================================
+  # S3: VULNERABLE BUCKET
+  # ==========================================================================
+  # Findings expected:
+  #   - No encryption (HIGH)
+  #   - No versioning (MEDIUM)
+  #   - No public access block (CRITICAL)
+  #   - No access logging (LOW)
+  
+  VulnerableS3Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "praetor-demo-vulnerable-${AWS::AccountId}"
+      # INTENTIONALLY MISSING:
+      # - BucketEncryption (no SSE)
+      # - VersioningConfiguration (disabled)
+      # - PublicAccessBlockConfiguration (allows public access)
+      # - LoggingConfiguration (no access logs)
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: "praetor-security-demo"
+        - Key: WARNING
+          Value: "INTENTIONALLY-INSECURE-DELETE-AFTER-TESTING"
+
+  # ==========================================================================
+  # VPC: MINIMAL VPC FOR SECURITY GROUP
+  # ==========================================================================
+  # Free tier: VPCs are free, we just need one for the security group
+  
+  DemoVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: "10.99.0.0/16"
+      EnableDnsHostnames: false
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: "praetor-demo-vulnerable-vpc"
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: "praetor-security-demo"
+
+  # ==========================================================================
+  # SECURITY GROUP: DANGEROUS PORTS EXPOSED
+  # ==========================================================================
+  # Findings expected:
+  #   - SSH (22) exposed to 0.0.0.0/0 (CRITICAL)
+  #   - RDP (3389) exposed to 0.0.0.0/0 (CRITICAL)
+  #   - MySQL (3306) exposed to 0.0.0.0/0 (HIGH)
+  #   - PostgreSQL (5432) exposed to 0.0.0.0/0 (HIGH)
+  #   - Redis (6379) exposed to 0.0.0.0/0 (HIGH)
+  
+  VulnerableSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: "praetor-demo-vulnerable-sg"
+      GroupDescription: "INSECURE: Exposes dangerous ports to internet for Praetor demo"
+      VpcId: !Ref DemoVPC
+      SecurityGroupIngress:
+        # SSH - CRITICAL
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: "0.0.0.0/0"
+          Description: "INSECURE: SSH open to world"
+        # RDP - CRITICAL
+        - IpProtocol: tcp
+          FromPort: 3389
+          ToPort: 3389
+          CidrIp: "0.0.0.0/0"
+          Description: "INSECURE: RDP open to world"
+        # MySQL - HIGH
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          CidrIp: "0.0.0.0/0"
+          Description: "INSECURE: MySQL open to world"
+        # PostgreSQL - HIGH
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          CidrIp: "0.0.0.0/0"
+          Description: "INSECURE: PostgreSQL open to world"
+        # Redis - HIGH
+        - IpProtocol: tcp
+          FromPort: 6379
+          ToPort: 6379
+          CidrIp: "0.0.0.0/0"
+          Description: "INSECURE: Redis open to world"
+        # MongoDB - HIGH
+        - IpProtocol: tcp
+          FromPort: 27017
+          ToPort: 27017
+          CidrIp: "0.0.0.0/0"
+          Description: "INSECURE: MongoDB open to world"
+      Tags:
+        - Key: Name
+          Value: "praetor-demo-vulnerable-sg"
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: WARNING
+          Value: "INTENTIONALLY-INSECURE-DELETE-AFTER-TESTING"
+
+  # ==========================================================================
+  # IAM USER: NO MFA, INLINE POLICY
+  # ==========================================================================
+  # Findings expected:
+  #   - No MFA configured (HIGH)
+  #   - Inline policy attached (LOW)
+  #   - Direct policy attachment (LOW)
+  
+  VulnerableIAMUser:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: "praetor-demo-vulnerable-user"
+      # Inline policy (bad practice - should use managed policies via groups)
+      Policies:
+        - PolicyName: "InlineAdminPolicy"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - "s3:*"
+                  - "ec2:Describe*"
+                Resource: "*"
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: "praetor-security-demo"
+        - Key: WARNING
+          Value: "INTENTIONALLY-INSECURE-DELETE-AFTER-TESTING"
+
+  # Direct policy attachment (bad practice - should use groups)
+  VulnerableUserPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: "DirectAttachedPolicy"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - "ec2:Describe*"
+            Resource: "*"
+      Users:
+        - !Ref VulnerableIAMUser
+
+  # ==========================================================================
+  # IAM ROLE: OVERLY PERMISSIVE TRUST POLICY
+  # ==========================================================================
+  # Findings expected:
+  #   - Trust policy allows any AWS principal (CRITICAL)
+  
+  VulnerableIAMRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: "praetor-demo-vulnerable-role"
+      Description: "INSECURE: Overly permissive trust policy for Praetor demo"
+      # DANGEROUS: Allows any AWS account to assume this role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: "*"
+            Action: "sts:AssumeRole"
+            # No conditions - very dangerous!
+      Policies:
+        - PolicyName: "ReadOnlyAccess"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - "s3:GetObject"
+                  - "s3:ListBucket"
+                Resource: "*"
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: WARNING
+          Value: "INTENTIONALLY-INSECURE-DELETE-AFTER-TESTING"
+
+  # ==========================================================================
+  # LAMBDA: SECRETS IN ENV VARS
+  # ==========================================================================
+  # Findings expected:
+  #   - Secrets in environment variables (HIGH)
+  #   - (Runtime updated to 3.11 to ensure deployment success)
+  
+  VulnerableLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: "praetor-demo-vulnerable-lambda-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: "sts:AssumeRole"
+      ManagedPolicyArns:
+        - "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  VulnerableLambdaFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: "praetor-demo-vulnerable-function"
+      Description: "INSECURE: Secrets in env vars"
+      Runtime: python3.11
+      Handler: index.handler
+      Role: !GetAtt VulnerableLambdaRole.Arn
+      Timeout: 30
+      MemorySize: 128
+      # SECRETS IN ENVIRONMENT VARIABLES - Very bad practice!
+      Environment:
+        Variables:
+          DATABASE_PASSWORD: "SuperSecret123!"
+          API_KEY: "sk-1234567890abcdef"
+          SECRET_KEY: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+          DB_HOST: "prod-database.internal.company.com"
+          STRIPE_SECRET_KEY: "sk_live_51HaZaBbcdef123456"
+      Code:
+        ZipFile: |
+          def handler(event, context):
+              # This is just a placeholder function
+              return {
+                  'statusCode': 200,
+                  'body': 'Praetor Demo - Vulnerable Lambda'
+              }
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: WARNING
+          Value: "INTENTIONALLY-INSECURE-DELETE-AFTER-TESTING"
+
+  # ==========================================================================
+  # NOTE: Password Policy cannot be set via CloudFormation
+  # ==========================================================================
+  # The AWS::IAM::AccountPasswordPolicy resource type does not exist.
+  # Password policy must be configured manually or via AWS CLI:
+  #
+  # aws iam update-account-password-policy \
+  #   --minimum-password-length 6 \
+  #   --no-require-uppercase-characters \
+  #   --no-require-lowercase-characters \
+  #   --no-require-numbers \
+  #   --no-require-symbols \
+  #   --max-password-age 0 \
+  #   --password-reuse-prevention 0
+  #
+  # This would create findings for:
+  #   - Minimum password length too short (HIGH)
+  #   - No uppercase requirement (MEDIUM)
+  #   - No complexity requirements (MEDIUM)
+  #   - No password expiration (LOW)
+
+Outputs:
+  VulnerableBucketName:
+    Description: "Name of the vulnerable S3 bucket"
+    Value: !Ref VulnerableS3Bucket
+    
+  VulnerableSecurityGroupId:
+    Description: "ID of the vulnerable security group"
+    Value: !Ref VulnerableSecurityGroup
+    
+  VulnerableUserArn:
+    Description: "ARN of the vulnerable IAM user"
+    Value: !GetAtt VulnerableIAMUser.Arn
+    
+  VulnerableRoleArn:
+    Description: "ARN of the vulnerable IAM role"
+    Value: !GetAtt VulnerableIAMRole.Arn
+    
+  VulnerableLambdaArn:
+    Description: "ARN of the vulnerable Lambda function"
+    Value: !GetAtt VulnerableLambdaFunction.Arn
+
+  CleanupCommand:
+    Description: "Run this command to delete the demo stack"
+    Value: !Sub "aws cloudformation delete-stack --stack-name praetor-vulnerable-demo --region ${AWS::Region}"
+
+  WarningMessage:
+    Description: "IMPORTANT SECURITY WARNING"
+    Value: "These resources are INTENTIONALLY INSECURE. Delete this stack immediately after testing!"
